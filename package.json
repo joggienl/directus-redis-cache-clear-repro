@@ -1,0 +1,15 @@
+{
+  "name": "directus-redis-cache-clear-repro",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Minimal reproduction of @directus/memory KvRedis.clear() sending UNLINK with zero arguments",
+  "scripts": {
+    "verify": "node verify.mjs",
+    "verify:valkey": "node verify.mjs --backend valkey"
+  },
+  "dependencies": {
+    "@directus/memory": "4.1.3",
+    "ioredis": "5.8.2"
+  }
+}

@@ -1,24 +1,26 @@
-// Reproduction / verification script for the suspected @directus/memory
-// KvRedis.clear() bug: pipeline.unlink(keys) is called even when a Redis SCAN
-// batch is empty, which sends `UNLINK` with zero arguments and makes the server
-// reply "ERR wrong number of arguments for 'unlink' command".
+// Reproduction for the @directus/memory bug: KvRedis.clear() calls
+// pipeline.unlink(keys) even when a Redis SCAN batch is empty, which sends
+// `UNLINK` with zero key arguments. The server rejects that command with
+// "ERR wrong number of arguments for 'unlink' command".
+//
+// Standalone: uses the official @directus/memory package (pinned, installed
+// from the committed lockfile) against a real Redis/Valkey server in Docker.
+// No Directus installation, database or extensions needed.
 //
 // Usage:
 //   node verify.mjs                  # Redis 8.12.0 (default, public repro)
 //   node verify.mjs --backend valkey # Valkey 9.2.1
 //
-// Requires Docker Compose and Node.js 20+. No npm dependencies: talks RESP to
-// the cache directly over TCP.
+// Requires Docker Compose and Node.js 20+.
+import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
-const backend = process.argv.includes('--backend')
-	? process.argv[process.argv.indexOf('--backend') + 1]
-	: 'redis';
+const backendArg = process.argv.indexOf('--backend');
+const backend = backendArg === -1 ? 'redis' : process.argv[backendArg + 1];
 
 if (!['redis', 'valkey'].includes(backend)) {
 	console.error(`Unknown backend "${backend}". Use "redis" (default) or "valkey".`);
@@ -26,19 +28,14 @@ if (!['redis', 'valkey'].includes(backend)) {
 }
 
 const CACHE_IMAGE = backend === 'valkey' ? 'valkey/valkey:9.2.1' : 'redis:8.12.0';
-const CACHE_HOST = '127.0.0.1';
+const CACHE_CLI = backend === 'valkey' ? 'valkey-cli' : 'redis-cli';
 const CACHE_PORT = 16379;
-const ORIGIN = 'http://127.0.0.1:18055';
-const TOKEN = 'local-cache-clear-repro-token';
+const NAMESPACE = 'articles-cache';
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const composeEnv = { ...process.env, CACHE_IMAGE };
 
 function docker(...args) {
-	const result = spawnSync('docker', ['compose', ...args], {
-		cwd: root,
-		encoding: 'utf8',
-		env: { ...process.env, CACHE_IMAGE },
-	});
+	const result = spawnSync('docker', ['compose', ...args], { cwd: root, encoding: 'utf8', env: composeEnv });
 	if (result.error) throw result.error;
 	if (result.status !== 0) {
 		throw new Error(`docker compose ${args.join(' ')} failed:\n${result.stderr || result.stdout}`);
@@ -46,17 +43,33 @@ function docker(...args) {
 	return result.stdout;
 }
 
-function logs() {
-	return docker('logs', '--no-color', 'directus');
+// Run a command with the server's own CLI inside the cache container.
+function cacheCli(...args) {
+	const result = spawnSync('docker', ['compose', 'exec', '-T', 'cache', CACHE_CLI, ...args], {
+		cwd: root,
+		encoding: 'utf8',
+		env: composeEnv,
+	});
+	if (result.error) throw result.error;
+	if (result.status !== 0) {
+		throw new Error(`${CACHE_CLI} ${args.join(' ')} failed:\n${result.stderr || result.stdout}`);
+	}
+	return result.stdout.trim();
 }
 
-async function until(label, check, timeoutMs = 180_000) {
+function dockerLogs() {
+	// `docker compose logs` includes both stdout and stderr of the containers.
+	return docker('logs', '--no-color');
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function until(label, check, timeoutMs = 120_000) {
 	const deadline = Date.now() + timeoutMs;
 	let lastError;
 	while (Date.now() < deadline) {
 		try {
-			const value = await check();
-			if (value) return value;
+			if (await check()) return;
 		} catch (error) {
 			lastError = error;
 		}
@@ -65,144 +78,37 @@ async function until(label, check, timeoutMs = 180_000) {
 	throw new Error(`Timed out waiting for ${label}${lastError ? ` (last error: ${lastError.message})` : ''}`);
 }
 
-async function api(pathname, init = {}) {
-	const response = await fetch(`${ORIGIN}${pathname}`, {
-		...init,
-		headers: {
-			Authorization: `Bearer ${TOKEN}`,
-			...(init.body ? { 'Content-Type': 'application/json' } : {}),
-			...(init.headers ?? {}),
-		},
-	});
-	const text = await response.text();
-	if (!response.ok) {
-		throw new Error(`${init.method || 'GET'} ${pathname}: HTTP ${response.status}\n${text}`);
-	}
-	return text ? JSON.parse(text) : null;
+// --- Server-side command statistics (read via the in-container CLI) ---------
+
+function unlinkStats() {
+	const info = cacheCli('info', 'commandstats');
+	const line = info.split('\n').find((l) => l.trim().startsWith('cmdstat_unlink'));
+	if (!line) return { calls: 0, rejected: 0 };
+	return {
+		calls: Number(/calls=(\d+)/.exec(line)[1]),
+		// arity-rejected commands increment rejected_calls but not calls
+		rejected: Number(/rejected_calls=(\d+)/.exec(line)?.[1] ?? 0),
+	};
 }
 
-// --- Minimal RESP client (no dependencies) ---------------------------------
-
-function encodeCommand(args) {
-	const parts = [`*${args.length}\r\n`];
-	for (const arg of args) {
-		const buf = Buffer.from(String(arg));
-		parts.push(`$${buf.length}\r\n`, buf, '\r\n');
-	}
-	return Buffer.concat(parts.map((p) => (Buffer.isBuffer(p) ? p : Buffer.from(p))));
+async function measure(label, fn) {
+	const before = unlinkStats();
+	const result = await fn();
+	const after = unlinkStats();
+	const delta = { calls: after.calls - before.calls, rejected: after.rejected - before.rejected };
+	console.log(`  ${label}: UNLINK sent=${delta.calls}, rejected by server=${delta.rejected}`);
+	return { result, delta };
 }
 
-class RespClient {
-	constructor(host, port) {
-		this.host = host;
-		this.port = port;
-		this.buffer = Buffer.alloc(0);
-		this.waiters = [];
-	}
-
-	connect() {
-		return new Promise((resolve, reject) => {
-			this.socket = net.createConnection({ host: this.host, port: this.port });
-			this.socket.once('connect', () => resolve());
-			this.socket.once('error', reject);
-			this.socket.once('close', () => reject(new Error('connection closed before connect')));
-			this.socket.on('data', (chunk) => {
-				this.buffer = Buffer.concat([this.buffer, chunk]);
-				this.drain();
-			});
-		});
-	}
-
-	drain() {
-		for (;;) {
-			const parsed = parseReply(this.buffer);
-			if (!parsed) return;
-			this.buffer = this.buffer.subarray(parsed.consumed);
-			const waiter = this.waiters.shift();
-			if (waiter) waiter(parsed.value);
-		}
-	}
-
-	call(...args) {
-		return this.roundTrip(encodeCommand(args));
-	}
-
-	// Send a raw frame (used to prove what the server replies to `UNLINK` with no args)
-	raw(frame) {
-		return this.roundTrip(frame);
-	}
-
-	roundTrip(frame) {
-		return new Promise((resolve, reject) => {
-			const timer = setTimeout(() => reject(new Error('RESP round-trip timed out')), 5000);
-			this.waiters.push((value) => {
-				clearTimeout(timer);
-				resolve(value);
-			});
-			const onFail = (err) => {
-				clearTimeout(timer);
-				reject(err);
-			};
-			this.socket.once('error', onFail);
-			this.socket.once('close', () => onFail(new Error('connection closed')));
-			this.socket.write(frame);
-		});
-	}
-
-	close() {
-		this.socket?.destroy();
-	}
-}
-
-function parseReply(buf) {
-	const type = String.fromCharCode(buf[0]);
-	const lineEnd = buf.indexOf('\r\n');
-	if (buf[0] === undefined || (type !== '+' && type !== '-' && type !== ':' && lineEnd === -1)) return null;
-
-	if (type === '+' || type === '-') {
-		const message = buf.subarray(1, lineEnd).toString();
-		return { value: type === '-' ? new Error(message) : message, consumed: lineEnd + 2 };
-	}
-
-	if (type === ':') {
-		return { value: Number(buf.subarray(1, lineEnd).toString()), consumed: lineEnd + 2 };
-	}
-
-	if (type === '$') {
-		const len = Number(buf.subarray(1, lineEnd).toString());
-		if (len === -1) return { value: null, consumed: lineEnd + 2 };
-		const end = lineEnd + 2 + len + 2;
-		if (buf.length < end) return null;
-		return { value: buf.subarray(lineEnd + 2, lineEnd + 2 + len).toString(), consumed: end };
-	}
-
-	if (type === '*') {
-		const count = Number(buf.subarray(1, lineEnd).toString());
-		if (count === -1) return { value: null, consumed: lineEnd + 2 };
-		let offset = lineEnd + 2;
-		const items = [];
-		for (let i = 0; i < count; i++) {
-			const parsed = parseReply(buf.subarray(offset));
-			if (!parsed) return null;
-			items.push(parsed.value);
-			offset += parsed.consumed;
-		}
-		return { value: items, consumed: offset };
-	}
-
-	throw new Error(`Unsupported RESP type "${type}"`);
-}
-
-// --- Reproduction scenario ---------------------------------------------------
+// --- Main ---------------------------------------------------------------------
 
 async function main() {
 	console.log(`Backend: ${backend} (${CACHE_IMAGE})`);
-	console.log(`Directus: directus/directus:12.7.0 (bundles @directus/memory 4.1.3 + ioredis 5.8.2)`);
+	console.log(`Package: @directus/memory@4.1.3 + ioredis@5.8.2 (from committed package-lock.json)`);
 
-	const extensionDir = path.join(root, 'extensions', 'articles-cache');
-	if (!existsSync(path.join(extensionDir, 'node_modules'))) {
-		console.log('\nInstalling pinned extension dependencies (npm ci)...');
-		const result = spawnSync('npm', ['ci', '--no-audit', '--no-fund'], { cwd: extensionDir, encoding: 'utf8' });
+	if (!existsSync(path.join(root, 'node_modules', '@directus', 'memory'))) {
+		console.log('\nInstalling pinned dependencies from the lockfile (npm ci)...');
+		const result = spawnSync('npm', ['ci', '--no-audit', '--no-fund'], { cwd: root, encoding: 'utf8' });
 		if (result.status !== 0) throw new Error(`npm ci failed:\n${result.stderr || result.stdout}`);
 	}
 
@@ -211,153 +117,102 @@ async function main() {
 	docker('up', '-d');
 
 	console.log('Waiting for the cache server...');
-	await until('cache PING', async () => {
-		const client = new RespClient(CACHE_HOST, CACHE_PORT);
-		try {
-			await client.connect();
-			const pong = await client.call('PING');
-			client.close();
-			return pong === 'PONG';
-		} catch {
-			return false;
-		}
-	}, 60_000);
-
-	console.log('Waiting for Directus and the extension...');
-	await until('Directus API + extension logs', async () => {
-		let healthy = false;
-		try {
-			healthy = (await fetch(`${ORIGIN}/server/ping`, { signal: AbortSignal.timeout(2000) })).ok;
-		} catch { /* not ready yet */ }
-		const output = logs();
-		return (
-			healthy &&
-			output.includes('[ARTICLES-CACHE] connected to redis') &&
-			output.includes('[ARTICLES-CACHE] endpoint registered')
-		);
-	}, 240_000);
-
-	const cache = new RespClient(CACHE_HOST, CACHE_PORT);
-	await cache.connect();
+	await until('cache PING', () => cacheCli('ping') === 'PONG', 60_000);
 
 	// Zero the server-side command statistics so every rejected command below is
 	// attributable to this reproduction run.
-	await cache.call('CONFIG', 'RESETSTAT');
+	cacheCli('config', 'resetstat');
 
-	console.log('\n--- Scenario: realistic Directus API operations ---');
+	// Track process-level unhandled rejections: with plain ioredis 5.8.2 (no
+	// instrumentation) there should be none, because pipeline.exec() resolves
+	// with per-command [err, result] tuples.
+	const unhandledRejections = [];
+	process.on('unhandledRejection', (reason) => unhandledRejections.push(reason));
 
-	// 1. Create the articles collection and one article. The extension hook fires
-	//    on articles.items.create and calls cache.clear() while the cache namespace
-	//    is still EMPTY -> SCAN returns an empty batch.
-	await api('/collections', {
-		method: 'POST',
-		body: JSON.stringify({
-			collection: 'articles',
-			schema: {},
-			meta: { note: 'repro' },
-			fields: [
-				{ field: 'id', type: 'integer', meta: { hidden: true }, schema: { is_primary_key: true, has_auto_increment: true } },
-				{ field: 'title', type: 'string', schema: {} },
-			],
-		}),
+	// Load the pinned packages only after the environment is up.
+	const { default: Redis } = await import('ioredis');
+	const { createCache } = await import('@directus/memory');
+
+	const redis = new Redis(`redis://127.0.0.1:${CACHE_PORT}`);
+	await new Promise((resolve, reject) => {
+		redis.once('ready', resolve);
+		redis.once('error', reject);
 	});
-	console.log('1. POST /collections (articles)');
 
-	const created = await api('/items/articles', { method: 'POST', body: JSON.stringify({ title: 'Hello' }) });
-	const articleId = created.data.id;
-	console.log(`2. POST /items/articles -> id=${articleId}  (hook: cache.clear() on EMPTY namespace)`);
+	// A Redis-backed cache from the official @directus/memory package — the same
+	// store Directus uses internally. Default (non-hash) layout: each entry is its
+	// own namespaced key.
+	const cache = createCache({ type: 'redis', namespace: NAMESPACE, redis });
 
-	// 2. First read: cache miss, result is stored in Redis.
-	const first = await fetch(`${ORIGIN}/articles-cache/articles`, { headers: { Authorization: `Bearer ${TOKEN}` } });
-	const firstBody = await first.json();
-	console.log(`3. GET /articles-cache/articles -> x-cache=${first.headers.get('x-cache')} (${firstBody.data?.length} article(s))`);
+	console.log('\n--- Realistic cache lifecycle ---');
 
-	// 3. Second read: served from the cache.
-	const second = await fetch(`${ORIGIN}/articles-cache/articles`, { headers: { Authorization: `Bearer ${TOKEN}` } });
-	const secondBody = await second.json();
-	console.log(`4. GET /articles-cache/articles -> x-cache=${second.headers.get('x-cache')}`);
+	// 1. Read before anything is cached: miss.
+	assert.equal(await cache.get('articles:list'), undefined, 'expected cache miss');
+	console.log('1. get before set -> miss (undefined)');
 
-	// 4. Update the article through the regular Items API: hook fires cache.clear()
-	//    while a matching key EXISTS (single non-empty SCAN batch -> valid UNLINK).
-	await api(`/items/articles/${articleId}`, { method: 'PATCH', body: JSON.stringify({ title: 'Updated' }) });
-	console.log(`5. PATCH /items/articles/${articleId}  (hook: cache.clear() with keys present)`);
+	// 2. Cache a query result, then read it back: hit.
+	const articles = [{ id: 1, title: 'Hello' }];
+	await cache.set('articles:list', articles);
+	assert.deepEqual(await cache.get('articles:list'), articles, 'expected cache hit with stored value');
+	console.log('2. set + get -> hit, stored value returned');
 
-	const third = await fetch(`${ORIGIN}/articles-cache/articles`, { headers: { Authorization: `Bearer ${TOKEN}` } });
-	const thirdBody = await third.json();
-	console.log(`6. GET /articles-cache/articles -> x-cache=${third.headers.get('x-cache')} (cache was invalidated, title="${thirdBody.data?.[0]?.title}")`);
+	// 3. Invalidate after the underlying data changed, while the namespace is
+	//    populated: SCAN returns a non-empty batch -> valid UNLINK.
+	const clear1 = await measure('3. clear() with keys present', () => cache.clear());
+	assert.equal(clear1.delta.rejected, 0, 'UNLINK with keys must not be rejected');
+	assert.equal(await cache.get('articles:list'), undefined, 'cache must be empty after clear()');
+	console.log('   get after clear -> miss (invalidation worked)');
 
-	// 5. Two consecutive updates without a read in between: the first clear() removes
-	//    the cached key (valid UNLINK), the second clear() runs on the now-EMPTY
-	//    namespace -> empty SCAN batch -> UNLINK with zero arguments.
-	await api(`/items/articles/${articleId}`, { method: 'PATCH', body: JSON.stringify({ title: 'Updated again' }) });
-	console.log(`7. PATCH /items/articles/${articleId}  (hook: cache.clear() with keys present)`);
-	await api(`/items/articles/${articleId}`, { method: 'PATCH', body: JSON.stringify({ title: 'Updated once more' }) });
-	console.log(`8. PATCH /items/articles/${articleId}  (hook: cache.clear() on EMPTY namespace)`);
+	// 4. Data changes again before the cache was repopulated: clear() runs on the
+	//    now-empty namespace -> SCAN returns an empty batch -> UNLINK with zero
+	//    arguments -> rejected by the server.
+	await cache.set('articles:list', [{ id: 1, title: 'Updated' }]);
+	await measure('4. clear() with keys present (repopulated)', () => cache.clear());
+	const clear2 = await measure('5. clear() again on the EMPTY namespace', () => cache.clear());
+	assert.equal(await cache.get('articles:list'), undefined, 'cache must still be empty');
+	const keysAfter = cacheCli('keys', `${NAMESPACE}:*`);
+	console.log(`   KEYS ${NAMESPACE}:* after -> ${keysAfter === '' ? '(empty)' : keysAfter}`);
 
-	// Let all hooks finish before reading stats (create + 3 updates = 4 clears).
-	await until('invalidation hooks to run', () => logs().split('[ARTICLES-CACHE] cache cleared').length - 1 >= 4, 30_000);
-
-	// --- Evidence collection ---------------------------------------------------
+	// The cache itself keeps working after the rejected command.
+	await cache.set('articles:list', [{ id: 1, title: 'Updated again' }]);
+	assert.deepEqual(await cache.get('articles:list'), [{ id: 1, title: 'Updated again' }]);
+	console.log('6. set + get after the rejected clear() -> still works');
 
 	console.log('\n--- Evidence ---');
-
-	const keys = await cache.call('KEYS', '*');
-	console.log(`KEYS * -> ${JSON.stringify(keys)}`);
-
-	const stats = await cache.call('INFO', 'commandstats');
-	const statLines = stats
-		.split('\r\n')
-		.filter((line) => line.startsWith('cmdstat_unlink') || line.startsWith('cmdstat_scan'));
-	console.log('INFO commandstats:');
-	for (const line of statLines) console.log(`  ${line}`);
-
-	// Wire-level proof: this is the exact frame ioredis sends for pipeline.unlink([])
-	// (`UNLINK` with zero key arguments).
-	const rawReply = await cache.raw(Buffer.from('*1\r\n$6\r\nUNLINK\r\n'));
-	console.log(`Raw frame "*1\\r\\n$6\\r\\nUNLINK\\r\\n" (what pipeline.unlink([]) sends) -> server reply: ${rawReply.message}`);
-
-	const directusLogs = logs();
-	const interesting = directusLogs
-		.split('\n')
-		.filter((line) =>
-			line.includes('[ARTICLES-CACHE]') ||
-			/wrong number of arguments/i.test(line) ||
-			/ReplyError/i.test(line) ||
-			/unhandledRejection|UnhandledPromiseRejection/i.test(line),
-		);
-	console.log('\nDirectus log lines (extension + any error/rejection):');
-	for (const line of interesting) console.log(`  ${line}`);
-
-	const unlinkStat = statLines.find((line) => line.startsWith('cmdstat_unlink')) ?? '';
-	const rejectedCalls = Number(/rejected_calls=(\d+)/.exec(unlinkStat)?.[1] ?? 0);
-	const calls = Number(/calls=(\d+)/.exec(unlinkStat)?.[1] ?? 0);
+	const finalStats = unlinkStats();
+	console.log(`INFO commandstats cmdstat_unlink (whole run): calls=${finalStats.calls}, rejected_calls=${finalStats.rejected}`);
+	const scanInfo = cacheCli('info', 'commandstats').split('\n').find((l) => l.trim().startsWith('cmdstat_scan'))?.trim();
+	console.log(`INFO commandstats ${scanInfo}`);
+	console.log(`process unhandledRejection count (no instrumentation): ${unhandledRejections.length}`);
 
 	console.log('\n--- Verdict ---');
-	console.log(`UNLINK commands accepted by server: ${calls}, rejected (wrong number of arguments): ${rejectedCalls}`);
-	if (rejectedCalls > 0) {
+	if (clear2.delta.rejected > 0) {
 		console.log(
-			`\nREPRODUCED (${backend}): KvRedis.clear() sent UNLINK with zero arguments whenever a SCAN batch was empty; ` +
-			`the server rejected every one of them (${rawReply.message}).`,
+			`REPRODUCED (${backend}): clear() on an empty namespace sent UNLINK with zero arguments; ` +
+			`the server rejected it (${clear2.delta.rejected} rejected call(s)), while clear() with keys ` +
+			`present sent valid UNLINK commands.`,
 		);
 		console.log(
-			'Note: with ioredis 5.8.2, pipeline.exec() RESOLVES with per-command errors, and clear() ignores the ' +
-			'result tuples, so no exception surfaces in the Directus logs — the invalid command is only visible ' +
-			'server-side (commandstats rejected_calls) unless the application inspects pipeline results.',
+			'Note: with ioredis 5.8.2 alone, pipeline.exec() RESOLVES with per-command [err, result] tuples ' +
+			'and clear() ignores them, so await cache.clear() does not throw and no unhandled promise ' +
+			'rejection occurs (count above). The invalid command is visible server-side via commandstats.',
 		);
 	} else {
-		console.log(`\nNOT REPRODUCED (${backend}): no rejected UNLINK commands were observed.`);
+		console.log(`NOT REPRODUCED (${backend}): no rejected UNLINK commands were observed.`);
 		process.exitCode = 1;
 	}
 
-	cache.close();
+	assert.equal(unhandledRejections.length, 0, 'no unhandled rejections expected without instrumentation');
+
+	redis.disconnect();
 	console.log('\nEnvironment left running for inspection. Tear down with: docker compose down -v');
 }
 
 main().catch((error) => {
 	console.error(`\nVALIDATION INCOMPLETE: ${error.message}`);
 	try {
-		console.error('\n--- Recent container logs ---');
-		console.error(logs().split('\n').slice(-40).join('\n'));
+		console.error('\n--- Container logs (stdout and stderr) ---');
+		console.error(dockerLogs().split('\n').slice(-40).join('\n'));
 	} catch { /* docker may be unavailable */ }
 	process.exitCode = 1;
 });

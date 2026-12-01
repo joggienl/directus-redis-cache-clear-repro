@@ -1,6 +1,6 @@
 name: directus-redis-cache-clear-repro
 
-# Isolated, disposable reproduction environment.
+# Isolated, disposable cache server for the reproduction.
 #
 # Default backend is Redis (public reproduction):
 #   node verify.mjs
@@ -17,26 +17,5 @@ services:
     volumes:
       - cache-data:/data
 
-  directus:
-    image: directus/directus:12.7.0
-    ports:
-      - "127.0.0.1:18055:8055"
-    environment:
-      SECRET: "local-cache-clear-repro-secret-not-for-production"
-      DB_CLIENT: "sqlite3"
-      DB_FILENAME: "/directus/database/data.db"
-      ADMIN_EMAIL: "admin@example.com"
-      ADMIN_PASSWORD: "local-repro-password"
-      ADMIN_TOKEN: "local-cache-clear-repro-token"
-      PUBLIC_URL: "http://127.0.0.1:18055"
-      REDIS: "redis://cache:6379"
-      LOG_LEVEL: "info"
-    volumes:
-      - database:/directus/database
-      - ./extensions:/directus/extensions
-    depends_on:
-      - cache
-
 volumes:
-  database:
   cache-data:
